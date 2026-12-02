@@ -1,0 +1,87 @@
+import datetime
+import os
+import openpyxl
+import polars as pl
+
+
+def excel_kesfet(dosya_yolu: str, onizleme_satir: int = 5):
+    if not os.path.exists(dosya_yolu):
+        print(f"HATA: '{dosya_yolu}' dosyasi bulunamadi.")
+        return
+
+    # 1. DOSYA SISTEMI METADATA BILGILERI
+    stat = os.stat(dosya_yolu)
+    boyut_mb = stat.st_size / (1024 * 1024)
+    olusturma = datetime.datetime.fromtimestamp(stat.st_ctime).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    degistirme = datetime.datetime.fromtimestamp(stat.st_mtime).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+    print("=" * 75)
+    print(f" EXCEL DOSYA KESIF RAPORU: {os.path.basename(dosya_yolu)}")
+    print("=" * 75)
+    print(f"Tam Yol           : {os.path.abspath(dosya_yolu)}")
+    print(f"Dosya Boyutu      : {boyut_mb:.2f} MB ({stat.st_size:,} byte)")
+    print(f"Olusturulma       : {olusturma}")
+    print(f"Son Degistirilme  : {degistirme}")
+
+    # 2. EXCEL ICERIK METADATA VE SAYFA (SHEET) LISTESI (RAM Dostu read_only Modu)
+    wb = openpyxl.load_workbook(dosya_yolu, read_only=True, data_only=True)
+    props = wb.properties
+    sayfa_isimleri = wb.sheetnames
+
+    print("\n--- EXCEL METADATA (BELGE OZELLIKLERI) ---")
+    print(f"Yazar (Creator)   : {props.creator or '<Belirtilmemis>'}")
+    print(f"Son Kaydeden      : {props.lastModifiedBy or '<Belirtilmemis>'}")
+    print(f"Baslik / Konu     : {props.title or '-'} / {props.subject or '-'}")
+    print(f"Toplam Sayfa (Sheet) Sayisi: {len(sayfa_isimleri)}")
+
+    # Her sayfanin tahmini boyutunu ve gizlilik durumunu listele
+    print("\n--- SAYFA (SHEET) OZETI ---")
+    for idx, ad in enumerate(sayfa_isimleri, 1):
+        ws = wb[ad]
+        durum = ws.sheet_state  # 'visible', 'hidden', 'veryHidden'
+        # read_only modda max_row ve max_column dosya XML metadata'sindan aninda gelir
+        print(
+            f"  {idx}. {ad:<30} | Durum: {durum:<10} | Tahmini Boyut: {ws.max_row} satir x {ws.max_column} sutun"
+        )
+    wb.close()
+
+    # 3. HER SAYFA ICIN SUTUN YAPISI VE ILK N SATIR ONIZLEMESI (POLARS ILE HIZLI OKUMA)
+    print("\n" + "=" * 75)
+    print(f" SAYFA ICERIK ONIZLEMELERI (ILK {onizleme_satir} SATIR)")
+    print("=" * 75)
+
+    for sayfa in sayfa_isimleri:
+        print(f"\n>>> SAYFA: [{sayfa}] <<<")
+        try:
+            # Tum dosyayi RAM'e almadan sadece ilk N satiri okur
+            df_onizleme = pl.read_excel(
+                dosya_yolu,
+                sheet_name=sayfa,
+                read_options={"n_rows": onizleme_satir},
+            )
+
+            if df_onizleme.is_empty() and df_onizleme.width == 0:
+                print("  (Bu sayfa tamamen bos)")
+                continue
+
+            print(
+                f"Sutun Sayisi: {df_onizleme.width} | Okunan Onizleme Satiri: {df_onizleme.height}"
+            )
+            print("Sutunlar ve Veri Tipleri:")
+            for col_name, dtype in df_onizleme.schema.items():
+                print(f"  - {col_name:<28} : {dtype}")
+
+            print("\nIlk Satirlar:")
+            print(df_onizleme)
+
+        except Exception as e:
+            print(f"  [!] '{sayfa}' sayfasi okunurken hata olustu: {e}")
+
+
+if __name__ == "__main__":
+    # Incelemek istedigin Excel dosyasinin yolunu buraya yaz
+    excel_kesfet("ornek_dosya.xlsx", onizleme_satir=5)
