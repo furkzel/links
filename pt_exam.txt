@@ -1,0 +1,450 @@
+# -*- coding: utf-8 -*-
+"""Python 3.15 kurulumunu tanılar ve UTF-8 metin raporu üretir."""
+
+import datetime
+import locale
+import os
+import platform
+import re
+import shutil
+import struct
+import sys
+import tempfile
+from pathlib import Path, PureWindowsPath
+
+REPORT_NAME = "python_ortam_raporu.txt"
+URLS = ("https://pypi.org/", "https://files.pythonhosted.org/")
+TOOLS = ("git", "gcc", "cl.exe", "curl", "uv", "conda", "poetry")
+ENV_KEYS = """
+PYTHONPATH PYTHONHOME VIRTUAL_ENV CONDA_PREFIX HTTP_PROXY HTTPS_PROXY
+ALL_PROXY NO_PROXY REQUESTS_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR SSLKEYLOGFILE
+CURL_CA_BUNDLE OPENSSL_CONF PIP_INDEX_URL PIP_EXTRA_INDEX_URL PIP_TRUSTED_HOST PIP_CERT
+PIP_CLIENT_CERT PIP_CONFIG_FILE
+""".split()
+URL_PATTERN = re.compile(r"[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.I)
+SECRET_NAME = r"password|passwd|passphrase|token|secret|api[-_]?key|authorization"
+SECRET_LINE = re.compile(
+    rf"(?im)^([ \t]*[^\s=:]*?(?:{SECRET_NAME})[ \t]*[=:])[^\r\n]*"
+)
+PROXY_AUTH = re.compile(r"(?<![\w/])[^\s:'\"/=@]+:[^\s'\"/@]+@(?=[\w\[])")
+
+
+def clean(value):
+    def clean_url(match):
+        scheme, rest = match.group().split("://", 1)
+        pieces = re.split(r"([/?#])", rest, maxsplit=1)
+        host = pieces[0]
+        if "@" in host:
+            host = "<gizlendi>@" + host.rsplit("@", 1)[1]
+        suffix = re.sub(r"[?#].*", "?<gizlendi>", "".join(pieces[1:]))
+        return f"{scheme}://{host}{suffix}"
+
+    value = SECRET_LINE.sub(r"\1<gizlendi>", str(value))
+    value = URL_PATTERN.sub(clean_url, value)
+    return PROXY_AUTH.sub("<gizlendi>@", value)
+
+
+def check(out, label, action):
+    try:
+        return action()
+    except Exception as exc:
+        out.append(f"[HATA] {label} — {type(exc).__name__}: {exc}")
+        return None
+
+
+def show(out, label, action):
+    return check(out, label, lambda: out.append(f"{label} = {action()}"))
+
+
+def path_entries():
+    path = os.environ.get("PATH")
+    return [] if path is None else path.split(os.pathsep)
+
+
+def on_path(name):
+    for entry in path_entries():
+        directory = os.path.abspath(entry.strip('"'))
+        found = shutil.which(os.path.join(directory, name))
+        if found:
+            return found
+    return None
+
+
+def windowsapps_kind(path):
+    parts = tuple(part.casefold() for part in PureWindowsPath(path).parts)
+    if "windowsapps" not in parts:
+        return None
+    index = parts.index("windowsapps")
+    if index and parts[index - 1] == "microsoft":
+        return "WindowsApps uygulama yürütme takma adı"
+    return "WindowsApps paket dizini"
+
+
+def can_write(directory):
+    # Windows'ta dosya kapatıldığında otomatik silinir.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".py-diagnostic-") as file:
+        file.write(b"test")
+        file.flush()
+    return True
+
+
+def admin_status():
+    if os.name == "nt":
+        import ctypes
+
+        return "Evet" if ctypes.windll.shell32.IsUserAnAdmin() else "Hayır"
+    return "Evet (root)" if os.geteuid() == 0 else "Hayır"
+
+
+def decode_output(data):
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        encoding = "oem" if os.name == "nt" else locale.getpreferredencoding(False)
+        return data.decode(encoding, errors="backslashreplace")
+
+
+def command(out, label, args):
+    out.append(f"\n{label}")
+    if not args[0]:
+        out.append("[HATA] Çalıştırılabilir dosya yolu boş.")
+        return None
+
+    def run():
+        import subprocess
+
+        env = dict(os.environ, PYTHONIOENCODING="utf-8:backslashreplace")
+        result = subprocess.run(args, capture_output=True, env=env, timeout=12)
+        return result.returncode, decode_output(result.stdout), decode_output(result.stderr)
+
+    result = check(out, label, run)
+    if result is None:
+        return None
+    returncode, stdout, stderr = result
+    stdout, stderr = stdout.strip(), stderr.strip()
+    out.append(f"Çıkış kodu = {returncode}")
+    if stdout:
+        out.append(stdout)
+    if stderr:
+        out.extend(("stderr", stderr))
+    if returncode:
+        out.append(f"[HATA] {label} başarısız.")
+        return None
+    return stdout
+
+
+def health(out, checks, paths, pip_details):
+    version = sys.version.split()[0]
+    if sys.version_info[:2] == (3, 15):
+        out.append(f"[OK] Python {version}")
+    else:
+        out.append(f"[KRITIK] Beklenen sürüm Python 3.15, çalışan sürüm {version}.")
+    if sys.version_info.releaselevel != "final":
+        out.append("[UYARI] Python ön sürümü çalışıyor.")
+
+    if os.name == "nt":
+        for name, path in (
+            ("sys.executable", sys.executable),
+            ("sys.base_prefix", sys.base_prefix),
+            *paths.items(),
+        ):
+            if path:
+                kind = windowsapps_kind(path)
+                if kind:
+                    out.append(f"[UYARI] {name} — {kind}: {path}")
+        if sys.executable and not windowsapps_kind(sys.executable):
+            out.append("[OK] Çalışan yorumlayıcının yolu WindowsApps dışında.")
+
+    venv = sys.prefix != sys.base_prefix or hasattr(sys, "real_prefix")
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if venv:
+        out.append("[OK] Çalışan yorumlayıcı bir sanal ortamda (venv/virtualenv).")
+    elif conda_prefix and same_path(conda_prefix, sys.prefix):
+        out.append("[OK] Çalışan yorumlayıcı bir Conda ortamında.")
+    else:
+        out.append("[UYARI] Çalışan yorumlayıcı global kurulumdan başlatıldı.")
+
+    marker = os.environ.get("VIRTUAL_ENV")
+    if marker and (not venv or not same_path(marker, sys.prefix)):
+        out.append("[UYARI] VIRTUAL_ENV çalışan yorumlayıcıyla eşleşmiyor.")
+
+    for directory in dict.fromkeys((getattr(sys, "real_prefix", sys.base_prefix), sys.prefix)):
+        if check(checks, f"Yazma denemesi {directory}", lambda: can_write(directory)):
+            out.append(f"[OK] Geçici dosya oluşturulup yazıldı: {directory}")
+        else:
+            out.append(f"[UYARI] Yazma yetkisi doğrulanamadı: {directory}")
+
+    pip_version = command(
+        pip_details, "python -P -m pip --version",
+        [sys.executable, "-P", "-m", "pip", "--version"],
+    )
+    if pip_version:
+        out.append("[OK] Çalışan yorumlayıcı pip'i çalıştırabiliyor.")
+    else:
+        out.append("[KRITIK] Çalışan yorumlayıcı pip'i çalıştıramadı. Bkz. bölüm 7.")
+
+    path_pip = paths["pip"]
+    if not path_pip:
+        out.append("[UYARI] PATH üzerinde pip bulunamadı.")
+        return
+    path_version = command(pip_details, "PATH üzerindeki pip --version", [path_pip, "--version"])
+    if not path_version:
+        out.append(f"[UYARI] PATH üzerindeki pip çalıştırılamadı: {path_pip}")
+    elif path_version != pip_version:
+        out.append(f"[UYARI] PATH pip sürüm/konum çıktısı yorumlayıcıyla uyuşmuyor: {path_pip}")
+    else:
+        out.append(f"[OK] PATH üzerindeki pip çalışıyor: {path_pip}")
+
+
+def same_path(left, right):
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def system_info(out):
+    def username():
+        from getpass import getuser
+
+        return getuser()
+
+    fields = {
+        "sys.version": lambda: sys.version,
+        "Derleyici": platform.python_compiler,
+        "Yorumlayıcı mimarisi": lambda: f"{struct.calcsize('P') * 8}-bit",
+        "Sistem mimarisi": platform.machine,
+        "İşletim sistemi": platform.platform,
+        "İşletim sistemi sürümü": platform.version,
+        "Mantıksal CPU sayısı": os.cpu_count,
+        "Kullanıcı": username,
+        "Yönetici (çalışan süreç)": admin_status,
+    }
+    for name in ("executable", "prefix", "base_prefix", "exec_prefix"):
+        fields[f"sys.{name}"] = lambda name=name: getattr(sys, name)
+    for label, action in fields.items():
+        show(out, label, action)
+
+
+def directories(out):
+    def config_paths():
+        from sysconfig import get_paths
+
+        out.extend(f"sysconfig.{key} = {value}" for key, value in get_paths().items())
+
+    def site_paths():
+        import site
+
+        show(out, "site.getsitepackages()", lambda: site.getsitepackages())
+        show(out, "site.getusersitepackages()", lambda: site.getusersitepackages())
+        show(out, "site.ENABLE_USER_SITE", lambda: site.ENABLE_USER_SITE)
+
+    check(out, "sysconfig.get_paths()", config_paths)
+    check(out, "site", site_paths)
+    out.append("sys.path")
+    out.extend(f"  {index:02d}. {path!r}" for index, path in enumerate(sys.path, 1))
+
+
+def environment(out, paths):
+    prefixes = ("PYTHON", "PY_PYTHON", "PIP_", "SSL_", "OPENSSL_", "VIRTUAL_ENV_")
+    extra = {
+        key for key in os.environ
+        if key.upper().startswith(prefixes) or key.upper().endswith("_PROXY")
+    }
+    for key in sorted(set(ENV_KEYS) | extra, key=str.upper):
+        value = os.environ.get(key)
+        if value is not None and re.search(SECRET_NAME, key, re.I):
+            value = "<gizlendi>"
+        out.append(f"{key} = {value!r}" if value is not None else f"{key} = (tanımsız)")
+
+    out.append("\nPATH girdileri (arama sırası)")
+    candidates = {os.path.dirname(path) for path in paths.values() if path}
+    for index, entry in enumerate(path_entries(), 1):
+        directory = os.path.abspath(entry.strip('"'))
+        related = (
+            re.search(r"python|conda|venv|windowsapps", directory, re.I)
+            or any(same_path(directory, candidate) for candidate in candidates)
+        )
+        marker = " [Python ile ilgili]" if related else ""
+        out.append(f"  {index:02d}. {entry!r}{marker}")
+    for name, path in paths.items():
+        out.append(f"PATH → {name} = {path or '(bulunamadı)'}")
+
+
+def https_check(out, url):
+    import socket
+    import ssl
+    from urllib.error import HTTPError, URLError
+    from urllib.request import (
+        HTTPRedirectHandler, HTTPSHandler, Request, build_opener,
+    )
+
+    class StopRedirects(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    try:
+        # Python 3.15'in doğrulama seçenekleriyle oturum anahtarı günlüğü açmadan bağlan.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+        context.load_default_certs()
+        opener = build_opener(HTTPSHandler(context=context), StopRedirects())
+        request = Request(url, method="HEAD")
+        with opener.open(request, timeout=8) as response:
+            out.append(f"[OK] {url} — TLS doğrulandı, HTTP {response.status}.")
+        return
+    except HTTPError as exc:
+        with exc:
+            if exc.code == 407:
+                out.append(f"[HATA] {url} — HTTP 407, proxy kimlik doğrulaması gerekiyor.")
+            elif exc.code == 404 and url == "https://files.pythonhosted.org/":
+                out.append(f"[OK] {url} — TLS doğrulandı, kök adres HTTP 404 döndü.")
+            elif 300 <= exc.code < 400:
+                location = exc.headers.get("Location", "(belirtilmedi)")
+                out.append(f"[UYARI] {url} — HTTP {exc.code}, yönlendirme: {location}")
+            else:
+                out.append(f"[HATA] {url} — HTTP {exc.code} {exc.reason}.")
+        return
+    except URLError as exc:
+        reason = exc.reason
+    except OSError as exc:
+        reason = exc
+
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        code = reason.verify_code
+        detail = f"Sertifika doğrulanamadı ({code}): {reason.verify_message}."
+        if code in {18, 19, 20, 21}:
+            detail += (" Kurumsal TLS denetimi varsa onaylı kök/ara CA eksik olabilir."
+                       " Sunucunun eksik sertifika zinciri de aynı hatayı verebilir.")
+    elif isinstance(reason, ssl.SSLError):
+        detail = f"TLS oturumu kurulamadı: {reason}"
+    elif isinstance(reason, socket.gaierror):
+        detail = f"DNS çözümlemesi başarısız (hedef veya proxy): {reason}"
+    elif isinstance(reason, TimeoutError):
+        detail = f"Hedef veya proxy zaman aşımına uğradı: {reason}"
+    elif "407" in str(reason) and "tunnel connection failed" in str(reason).lower():
+        detail = f"Proxy kimlik doğrulaması gerekiyor (HTTP 407): {reason}"
+    elif "tunnel connection failed" in str(reason).lower():
+        detail = f"Proxy HTTPS CONNECT tünelini açamadı: {reason}"
+    else:
+        detail = f"Hedefe veya yapılandırılmış proxy'ye bağlanılamadı: {reason}"
+    out.append(f"[HATA] {url} — {detail}")
+
+
+def network(out):
+    def proxies():
+        from urllib.request import getproxies
+
+        settings = getproxies()
+        out.extend(f"Proxy {key} = {value}" for key, value in sorted(settings.items()))
+        if not settings:
+            out.append("Algılanan proxy ayarı yok.")
+
+    def trust():
+        import ssl
+
+        out.append(f"OpenSSL = {ssl.OPENSSL_VERSION}")
+        for key, value in ssl.get_default_verify_paths()._asdict().items():
+            out.append(f"SSL {key} = {value!r}")
+
+    check(out, "urllib.request.getproxies()", proxies)
+    check(out, "ssl.get_default_verify_paths()", trust)
+    for url in URLS:
+        check(out, url, lambda: https_check(out, url))
+
+
+def inventory(out):
+    from importlib.metadata import distributions
+
+    rows = []
+    for dist in distributions():
+        def row():
+            name = dist.metadata.get("Name") or "(ad bulunamadı)"
+            return name, dist.version or "(sürüm bulunamadı)", str(dist.locate_file(""))
+
+        result = check(out, "Paket meta verisi", row)
+        if result is not None:
+            rows.append(result)
+    out.append(f"Görünür dağıtım sayısı = {len(rows)}")
+    out.extend(f"{name} | {version} | {location}" for name, version, location
+               in sorted(rows, key=lambda item: item[0].casefold()))
+
+
+def packages(out, pip_details):
+    out.extend(pip_details)
+    out.append("\nimportlib.metadata — Paket | Sürüm | Kurulum konumu")
+    check(out, "importlib.metadata", lambda: inventory(out))
+    for args in (("config", "list"), ("config", "debug"), ("list", "--verbose")):
+        command(
+            out, f"python -P -m pip {' '.join(args)}",
+            [sys.executable, "-P", "-m", "pip", "--disable-pip-version-check", *args],
+        )
+
+
+def save_report(report):
+    # Geçici dosya aynı dizinde tutulur. Tam rapor hazır olunca hedef değiştirilir.
+    def write(directory, content):
+        target = directory / REPORT_NAME
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=directory, prefix=".py-report-", delete=False, mode="w",
+                encoding="utf-8", errors="backslashreplace",
+            ) as file:
+                temporary = Path(file.name)
+                file.write(content)
+            os.replace(temporary, target)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return target
+
+    try:
+        return write(Path.cwd(), report)
+    except OSError as exc:
+        fallback = Path(tempfile.mkdtemp(prefix="python-ortam-"))
+        note = clean(f"[HATA] Çalışma dizinine rapor yazılamadı: {exc}")
+        heading, rest = report.split("\n", 1)
+        return write(fallback, f"{heading}\n{note}\n{rest}")
+
+
+def main():
+    summary = ["1. Çalıştırma Özeti ve Kritik Uyarılar (Health Check)",
+               f"Zaman = {datetime.datetime.now().astimezone().isoformat(timespec='seconds')}"]
+    health_errors, pip_details = [], []
+    paths = {
+        name: check(health_errors, f"PATH araması ({name})", lambda: on_path(name))
+        for name in ("python", "python3", "python3.15", "pip")
+    }
+    check(health_errors, "Health Check", lambda: health(summary, health_errors, paths, pip_details))
+    summary.extend(health_errors)
+    sections = (
+        ("2. Sistem, Donanım ve Python Çekirdek Bilgileri", system_info),
+        ("3. Dizin Yapısı ve Modül Arama Yolları", directories),
+        ("4. Ortam Değişkenleri ve Sistem PATH Analizi", lambda out: environment(out, paths)),
+        ("5. Kurumsal Ağ, Proxy ve SSL Sertifika Testi", network),
+        ("6. Derleyici ve Yardımcı Araç Kontrolleri", tools_info),
+        ("7. Pip Yapılandırması ve Yüklü Paketler", lambda out: packages(out, pip_details)),
+    )
+    for title, action in sections:
+        summary.extend(("", title))
+        check(summary, title, lambda: action(summary))
+    summary.append("")
+    try:
+        target = save_report(clean("\n".join(summary)))
+    except OSError as exc:
+        console(f"[HATA] Rapor kaydedilemedi: {clean(exc)}", sys.stderr)
+        return 1
+    console(f"Rapor kaydedildi: {target}", sys.stdout)
+    return 0
+
+
+def tools_info(out):
+    for name in TOOLS:
+        show(out, name, lambda: on_path(name) or "(PATH üzerinde bulunamadı)")
+
+
+def console(message, stream):
+    encoding = stream.encoding or "utf-8"
+    print(message.encode(encoding, errors="backslashreplace").decode(encoding), file=stream)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
